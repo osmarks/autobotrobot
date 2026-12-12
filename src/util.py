@@ -1,4 +1,6 @@
 import re
+import asyncio
+import os
 import datetime
 import parsedatetime
 import ast
@@ -345,70 +347,536 @@ def chunks(source, length):
     for i in range(0, len(source), length):
         yield source[i : i+length]
 
+# LLM backends
+#
+# One canonical request format (a list of chat messages) is translated into
+# whatever wire format each configured backend speaks, so a backend can be
+# swapped out in config without touching call sites. Supported `kind`s:
+#
+#   chat       OpenAI-compatible /v1/chat/completions (llama.cpp, vLLM, TabbyAPI,
+#              OpenRouter, Together, Groq, DeepSeek, Mistral, xAI, ...)
+#   responses  OpenAI /v1/responses
+#   anthropic  Anthropic /v1/messages
+#   gemini     Google Generative Language :generateContent
+#   completion legacy /v1/completions (text completion; messages are rendered
+#              into a transcript)
+#
+# Backends are tried in health-then-priority order, with bounded retries and
+# exponential backoff for transient failures (timeouts, 429s, 5xx) and
+# immediate failover for everything else.
+
 @dataclasses.dataclass
 class BackendStatus:
     consecutive_failures: int = 0
     avoid_until: datetime.datetime | None = None
 
-last_failures = {}
+backend_status = {}
+# old name, kept so existing debug/REPL usage keeps working
+last_failures = backend_status
 
 backend_successes = prometheus_client.Counter("abr_llm_backend_success", "Number of successful requests to LLM backends", labelnames=["backend"])
 backend_failures = prometheus_client.Counter("abr_llm_backend_failure", "Number of failed requests to LLM backends", labelnames=["backend"])
+backend_tokens = prometheus_client.Counter("abr_llm_tokens", "Tokens billed by LLM backends", labelnames=["backend", "type"])
+backend_latency = prometheus_client.Histogram("abr_llm_latency_seconds", "Latency of LLM backend requests", labelnames=["backend"])
 
-async def generate_raw(sess: aiohttp.ClientSession, backend, prompt, stop):
-    async with sess.post(backend["url"], json={
-        "prompt": prompt,
-        "max_tokens": 600,
-        "stop": stop,
-        "client": "abr",
-        **backend.get("params", {})
-    }, headers=backend.get("headers", {}), timeout=aiohttp.ClientTimeout(total=30)) as res:
-        data = await res.json()
-        print(data)
-        return data["choices"][0]["text"]
+DEFAULT_MAX_TOKENS = 600
+DEFAULT_TIMEOUT = 120
+MAX_BACKOFF = 30
+MAX_AVOID = 600
+# 529 is Anthropic's "overloaded"
+RETRYABLE_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
 
-async def generate(sess: aiohttp.ClientSession, prompt, stop=["\n"]):
-    backends = config["ai"]["llm_backend"]
-    for backend in backends:
-        if backend["url"] not in last_failures:
-            last_failures[backend["url"]] = BackendStatus()
-        status = last_failures[backend["url"]]
+API_PATHS = {
+    "chat": "/chat/completions",
+    "responses": "/responses",
+    "anthropic": "/messages",
+    "gemini": "/models/{model}:generateContent",
+    "completion": "/completions"
+}
+
+class LLMError(Exception):
+    def __init__(self, message, *, retryable=False, retry_after=None):
+        super().__init__(message)
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+@dataclasses.dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict
+
+@dataclasses.dataclass
+class Generation:
+    text: str = ""
+    backend: str | None = None
+    finish_reason: str | None = None
+    usage: dict = dataclasses.field(default_factory=dict)
+    tool_calls: list[ToolCall] = dataclasses.field(default_factory=list)
+
+    # callers which only care about the text can keep treating this as a string-ish
+    def __str__(self): return self.text
+    def __bool__(self): return bool(self.text.strip() or self.tool_calls)
+
+# message construction helpers (canonical format)
+def message(role, content, name=None):
+    msg = {"role": role, "content": content}
+    if name: msg["name"] = name
+    return msg
+
+def text_part(text): return {"type": "text", "text": text}
+def image_part(url, mime_type="image/png"): return {"type": "image", "url": url, "mime_type": mime_type}
+
+def content_text(msg):
+    content = msg.get("content")
+    if content is None: return ""
+    if isinstance(content, str): return content
+    return "\n".join(part["text"] for part in content if part.get("type") == "text")
+
+def content_parts(msg):
+    content = msg.get("content")
+    if content is None: return []
+    if isinstance(content, str): return [text_part(content)]
+    return content
+
+NAME_SANITIZER = re.compile("[^a-zA-Z0-9_-]")
+def sanitize_name(name):
+    return NAME_SANITIZER.sub("_", name)[:64] or "user"
+
+def infer_api_kind(url):
+    path = url.split("?")[0].rstrip("/")
+    if "chat/completions" in path: return "chat"
+    if path.endswith("/responses"): return "responses"
+    if path.endswith("/messages") or "api.anthropic.com" in path: return "anthropic"
+    if ":generatecontent" in path.lower() or "generativelanguage" in path: return "gemini"
+    if path.endswith("/completions"): return "completion"
+    # modern default: everything new speaks chat completions
+    return "chat"
+
+def normalize_backend(raw):
+    if isinstance(raw, str): raw = {"url": raw}
+    backend = dict(raw)
+
+    kind = backend.get("kind")
+    if kind is not None and kind not in API_PATHS:
+        raise ValueError(f"unknown LLM backend kind {kind!r} (expected one of {', '.join(API_PATHS)})")
+    url = backend.get("url")
+    if not url:
+        base = backend.get("base_url")
+        if not base: raise ValueError("LLM backend needs either url or base_url")
+        kind = kind or "chat"
+        url = base.rstrip("/") + API_PATHS[kind].format(model=backend.get("model", ""))
+    kind = kind or infer_api_kind(url)
+    backend["url"] = url
+    backend["kind"] = kind
+    backend["name"] = backend.get("name") or url
+
+    headers = dict(backend.get("headers", {}))
+    headers.setdefault("content-type", "application/json")
+    api_key = backend.get("api_key")
+    if not api_key and backend.get("api_key_env"):
+        api_key = os.environ.get(backend["api_key_env"])
+        if not api_key: logging.warning("LLM backend %s: %s is unset", backend["name"], backend["api_key_env"])
+    if api_key:
+        if kind == "anthropic": headers.setdefault("x-api-key", api_key)
+        elif kind == "gemini": headers.setdefault("x-goog-api-key", api_key)
+        else: headers.setdefault("authorization", f"Bearer {api_key}")
+    if kind == "anthropic": headers.setdefault("anthropic-version", "2023-06-01")
+    backend["headers"] = headers
+
+    backend.setdefault("params", {})
+    backend.setdefault("priority", 0)
+    backend.setdefault("retries", 2)
+    backend.setdefault("timeout", DEFAULT_TIMEOUT)
+    backend.setdefault("max_tokens", DEFAULT_MAX_TOKENS)
+    # some chat endpoints reject a system role, and legacy completion has no roles
+    if kind == "completion": backend.setdefault("client", "abr")
+    backend.setdefault("supports_system", kind != "completion")
+    backend.setdefault("supports_names", kind == "chat")
+    backend.setdefault("supports_tools", kind in ("chat", "anthropic"))
+    backend.setdefault("supports_images", False)
+    return backend
+
+def get_backends(group="llm_backend"):
+    ai = config.get("ai", {})
+    raw = ai.get(group)
+    if raw is None and group == "llm_backend": raw = ai.get("backends")
+    if raw is None: return []
+    if not isinstance(raw, list): raw = [raw]
+    return [normalize_backend(b) for b in raw]
+
+def render_messages_as_prompt(messages, assistant_name=None):
+    """Flatten chat messages into a transcript for legacy completion endpoints."""
+    parts = []
+    for msg in messages:
+        text = content_text(msg)
+        role = msg["role"]
+        if role == "tool":
+            parts.append(f"[{msg.get('name', 'tool')} returned: {text}]")
+            continue
+        for call in msg.get("tool_calls", []):
+            parts.append(f"[{assistant_name or 'assistant'} called {call.name}({json_encode(call.arguments)})]")
+        if not text: continue
+        if role == "system": parts.append(text)
+        elif role == "assistant": parts.append(f"{assistant_name}: {text}" if assistant_name else text)
+        else:
+            name = msg.get("name")
+            parts.append(f"{name}: {text}" if name else text)
+    prompt = "\n".join(parts)
+    if assistant_name: prompt += f"\n{assistant_name}:"
+    return prompt
+
+def collapse_system(messages):
+    """Fold system messages into the first user message, for backends without a system role."""
+    system = [content_text(m) for m in messages if m["role"] == "system"]
+    rest = [m for m in messages if m["role"] != "system"]
+    if not system: return rest
+    preamble = "\n\n".join(filter(None, system))
+    for i, msg in enumerate(rest):
+        if msg["role"] == "user":
+            rest[i] = dict(msg, content=[text_part(preamble)] + content_parts(msg))
+            return rest
+    return [message("user", preamble)] + rest
+
+def split_system(messages):
+    system = "\n\n".join(filter(None, (content_text(m) for m in messages if m["role"] == "system")))
+    return system, [m for m in messages if m["role"] != "system"]
+
+def convert_parts(parts, kind, images):
+    out = []
+    for part in parts:
+        if part.get("type") == "text":
+            if not part["text"]: continue
+            if kind == "chat": out.append({"type": "text", "text": part["text"]})
+            elif kind == "responses": out.append({"type": "input_text", "text": part["text"]})
+            elif kind == "anthropic": out.append({"type": "text", "text": part["text"]})
+            elif kind == "gemini": out.append({"text": part["text"]})
+        elif part.get("type") == "image":
+            if not images: continue
+            if kind == "chat": out.append({"type": "image_url", "image_url": {"url": part["url"]}})
+            elif kind == "responses": out.append({"type": "input_image", "image_url": part["url"]})
+            elif kind == "anthropic": out.append({"type": "image", "source": {"type": "url", "url": part["url"]}})
+            elif kind == "gemini": out.append({"file_data": {"mime_type": part.get("mime_type", "image/png"), "file_uri": part["url"]}})
+    return out
+
+def convert_tools(tools, kind):
+    """Tools are declared in OpenAI format and translated for other backends."""
+    if kind == "anthropic":
+        return [{
+            "name": t["function"]["name"],
+            "description": t["function"].get("description", ""),
+            "input_schema": t["function"].get("parameters", {"type": "object", "properties": {}})
+        } for t in tools]
+    return tools
+
+def build_messages(messages, backend):
+    kind, images = backend["kind"], backend["supports_images"]
+    out = []
+    for msg in messages:
+        role = msg["role"]
+        if kind == "chat":
+            if role == "tool":
+                out.append({"role": "tool", "tool_call_id": msg["tool_call_id"], "content": content_text(msg)})
+                continue
+            entry = {"role": role}
+            parts = convert_parts(content_parts(msg), kind, images)
+            # plain text stays a bare string: some endpoints only accept that form
+            if len(parts) == 1 and parts[0]["type"] == "text": entry["content"] = parts[0]["text"]
+            elif parts: entry["content"] = parts
+            else: entry["content"] = None if msg.get("tool_calls") else ""
+            if msg.get("name") and backend["supports_names"]: entry["name"] = sanitize_name(msg["name"])
+            if msg.get("tool_calls"):
+                entry["tool_calls"] = [{
+                    "id": c.id, "type": "function",
+                    "function": {"name": c.name, "arguments": json_encode(c.arguments)}
+                } for c in msg["tool_calls"]]
+            out.append(entry)
+        elif kind == "responses":
+            if role == "tool":
+                out.append({"type": "function_call_output", "call_id": msg["tool_call_id"], "output": content_text(msg)})
+                continue
+            for call in msg.get("tool_calls", []):
+                out.append({"type": "function_call", "call_id": call.id, "name": call.name, "arguments": json_encode(call.arguments)})
+            parts = convert_parts(content_parts(msg), kind, images)
+            if parts:
+                if role == "assistant": out.append({"role": "assistant", "content": content_text(msg)})
+                else: out.append({"role": role, "content": parts})
+        elif kind == "anthropic":
+            if role == "tool":
+                out.append({"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": msg["tool_call_id"], "content": content_text(msg)
+                }]})
+                continue
+            blocks = convert_parts(content_parts(msg), kind, images)
+            blocks += [{"type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments} for c in msg.get("tool_calls", [])]
+            if blocks: out.append({"role": role, "content": blocks})
+        elif kind == "gemini":
+            if role == "tool":
+                out.append({"role": "user", "parts": [{"functionResponse": {"name": msg.get("name", "tool"), "response": {"result": content_text(msg)}}}]})
+                continue
+            parts = convert_parts(content_parts(msg), kind, images)
+            parts += [{"functionCall": {"name": c.name, "args": c.arguments}} for c in msg.get("tool_calls", [])]
+            if parts: out.append({"role": "model" if role == "assistant" else "user", "parts": parts})
+    # Anthropic and Gemini require strict user/assistant alternation starting with user
+    if kind in ("anthropic", "gemini"):
+        key = "role"
+        merged = []
+        for entry in out:
+            if merged and merged[-1][key] == entry[key]:
+                field = "content" if kind == "anthropic" else "parts"
+                merged[-1][field] = merged[-1][field] + entry[field]
+            else: merged.append(entry)
+        first_user = "user"
+        while merged and merged[0]["role"] != first_user: merged.pop(0)
+        out = merged
+    return out
+
+def build_body(backend, messages, *, prompt, max_tokens, stop, tools):
+    kind = backend["kind"]
+    max_tokens = max_tokens or backend["max_tokens"]
+    extra = backend["params"]
+    tools = tools if tools and backend["supports_tools"] else None
+
+    if kind == "completion":
+        if prompt is None: prompt = render_messages_as_prompt(messages, backend.get("assistant_name"))
+        body = {"prompt": prompt, "max_tokens": max_tokens}
+        if stop: body["stop"] = stop
+    elif kind == "chat":
+        if not backend["supports_system"]: messages = collapse_system(messages)
+        body = {"messages": build_messages(messages, backend), "max_tokens": max_tokens}
+        if stop: body["stop"] = stop
+        if tools: body["tools"] = convert_tools(tools, kind)
+    elif kind == "responses":
+        system, rest = split_system(messages)
+        body = {"input": build_messages(rest, backend), "max_output_tokens": max_tokens}
+        if system: body["instructions"] = system
+        if tools: body["tools"] = [dict(t["function"], type="function") for t in tools]
+    elif kind == "anthropic":
+        system, rest = split_system(messages)
+        body = {"messages": build_messages(rest, backend), "max_tokens": max_tokens}
+        if system: body["system"] = system
+        if stop: body["stop_sequences"] = stop
+        if tools: body["tools"] = convert_tools(tools, kind)
+    elif kind == "gemini":
+        system, rest = split_system(messages)
+        generation_config = {"maxOutputTokens": max_tokens}
+        if stop: generation_config["stopSequences"] = stop
+        body = {"contents": build_messages(rest, backend), "generationConfig": generation_config}
+        if system: body["systemInstruction"] = {"parts": [{"text": system}]}
+        if tools: body["tools"] = [{"functionDeclarations": [
+            {"name": t["function"]["name"], "description": t["function"].get("description", ""),
+             "parameters": t["function"].get("parameters", {"type": "object", "properties": {}})}
+            for t in tools]}]
+
+    if backend.get("model"): body["model"] = backend["model"]
+    # strict endpoints (OpenAI, Anthropic, ...) reject unknown body fields, so the
+    # client tag only goes out where it is wanted
+    if backend.get("client"): body["client"] = backend["client"]
+    for key, value in extra.items():
+        if kind == "gemini" and key in ("temperature", "top_p", "top_k"):
+            body["generationConfig"][{"top_p": "topP", "top_k": "topK"}.get(key, key)] = value
+        else: body[key] = value
+    return body
+
+def parse_tool_arguments(raw):
+    if isinstance(raw, dict): return raw
+    if not raw: return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        logging.warning("LLM returned unparseable tool arguments: %r", raw)
+        return {}
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+def parse_response(backend, data):
+    kind = backend["kind"]
+    gen = Generation(backend=backend["name"])
+
+    if kind == "completion":
+        choice = data["choices"][0]
+        gen.text = choice.get("text") or ""
+        gen.finish_reason = choice.get("finish_reason")
+    elif kind == "chat":
+        choice = data["choices"][0]
+        msg = choice.get("message") or {}
+        content = msg.get("content")
+        # some endpoints return content as a list of parts, and reasoning models
+        # expose their thinking separately - which we deliberately drop
+        if isinstance(content, list):
+            gen.text = "".join(p.get("text", "") for p in content if p.get("type") in ("text", "output_text"))
+        else: gen.text = content or ""
+        gen.finish_reason = choice.get("finish_reason")
+        for call in msg.get("tool_calls") or []:
+            function = call.get("function", {})
+            gen.tool_calls.append(ToolCall(call.get("id") or random_id_str(), function.get("name", ""), parse_tool_arguments(function.get("arguments"))))
+    elif kind == "responses":
+        texts = []
+        for item in data.get("output", []):
+            if item.get("type") == "function_call":
+                gen.tool_calls.append(ToolCall(item.get("call_id") or random_id_str(), item.get("name", ""), parse_tool_arguments(item.get("arguments"))))
+            for part in item.get("content", []) or []:
+                if part.get("type") in ("output_text", "text"): texts.append(part.get("text", ""))
+        gen.text = data.get("output_text") or "".join(texts)
+        gen.finish_reason = data.get("status")
+    elif kind == "anthropic":
+        texts = []
+        for block in data.get("content", []):
+            if block.get("type") == "text": texts.append(block.get("text", ""))
+            elif block.get("type") == "tool_use":
+                gen.tool_calls.append(ToolCall(block.get("id") or random_id_str(), block.get("name", ""), block.get("input") or {}))
+        gen.text = "".join(texts)
+        gen.finish_reason = data.get("stop_reason")
+    elif kind == "gemini":
+        candidates = data.get("candidates") or []
+        if not candidates: raise LLMError(f"no candidates returned (promptFeedback: {data.get('promptFeedback')})")
+        candidate = candidates[0]
+        texts = []
+        for part in candidate.get("content", {}).get("parts", []) or []:
+            if "text" in part: texts.append(part["text"])
+            elif "functionCall" in part:
+                call = part["functionCall"]
+                gen.tool_calls.append(ToolCall(random_id_str(), call.get("name", ""), call.get("args") or {}))
+        gen.text = "".join(texts)
+        gen.finish_reason = candidate.get("finishReason")
+
+    usage = data.get("usage") or data.get("usageMetadata") or {}
+    for ours, theirs in (("prompt", ("prompt_tokens", "input_tokens", "promptTokenCount")),
+                         ("completion", ("completion_tokens", "output_tokens", "candidatesTokenCount"))):
+        for field in theirs:
+            if isinstance(usage.get(field), int):
+                gen.usage[ours] = usage[field]
+                backend_tokens.labels(backend["name"], ours).inc(usage[field])
+                break
+    return gen
+
+def random_id_str(): return f"call_{random_id():x}"
+
+def parse_retry_after(value):
+    try:
+        return max(0.0, min(float(value), MAX_BACKOFF))
+    except (TypeError, ValueError):
+        return None
+
+def api_error_message(data):
+    if not isinstance(data, dict): return None
+    error = data.get("error")
+    if isinstance(error, dict): return error.get("message") or json_encode(error)
+    if isinstance(error, str): return error
+    return None
+
+async def request_backend(sess: aiohttp.ClientSession, backend, messages, *, prompt=None, max_tokens=None, stop=None, tools=None):
+    body = build_body(backend, messages, prompt=prompt, max_tokens=max_tokens, stop=stop, tools=tools)
+    started = time.monotonic()
+    try:
+        async with sess.post(backend["url"], json=body, headers=backend["headers"],
+                             timeout=aiohttp.ClientTimeout(total=backend["timeout"])) as res:
+            raw = await res.text()
+            if res.status >= 400:
+                raise LLMError(f"HTTP {res.status}: {raw[:500]}",
+                    retryable=res.status in RETRYABLE_STATUSES,
+                    retry_after=parse_retry_after(res.headers.get("retry-after")))
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                raise LLMError(f"non-JSON response: {raw[:200]}", retryable=True) from None
+    except asyncio.TimeoutError:
+        raise LLMError(f"timed out after {backend['timeout']}s", retryable=True) from None
+    except aiohttp.ClientError as e:
+        raise LLMError(f"connection error: {e}", retryable=True) from e
+    finally:
+        backend_latency.labels(backend["name"]).observe(time.monotonic() - started)
+
+    # several providers return errors with a 200
+    if error := api_error_message(data): raise LLMError(f"API error: {error}")
+    try:
+        return parse_response(backend, data)
+    except LLMError:
+        raise
+    except (KeyError, IndexError, TypeError) as e:
+        raise LLMError(f"unexpected response shape ({e}): {json_encode(data)[:300]}") from e
+
+async def run_tool_loop(sess, backend, messages, *, prompt, max_tokens, stop, tools, tool_handler, max_tool_rounds):
+    """Single-backend generation, running up to max_tool_rounds rounds of tool calls."""
+    messages = list(messages)
+    for _ in range(max_tool_rounds + 1):
+        gen = await request_backend(sess, backend, messages, prompt=prompt, max_tokens=max_tokens, stop=stop, tools=tools)
+        if not gen.tool_calls or not tool_handler: return gen
+        messages.append({"role": "assistant", "content": gen.text, "tool_calls": gen.tool_calls})
+        for call in gen.tool_calls:
+            logging.info("LLM tool call %s(%s)", call.name, json_encode(call.arguments))
+            try:
+                result = await tool_handler(call)
+            except Exception as e:
+                logging.exception("LLM tool %s failed", call.name)
+                result = f"error: {e}"
+            messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": str(result)})
+        # a model which only called tools gets another turn to say something
+        prompt = None
+    return gen
+
+async def generate_chat(sess: aiohttp.ClientSession, messages, *, prompt=None, stop=None, max_tokens=None,
+                        tools=None, tool_handler=None, max_tool_rounds=2, backends=None, group="llm_backend",
+                        assistant_name=None):
+    """Generate a response from the first configured backend which manages it.
+
+    `messages` is the canonical form; `prompt` optionally overrides the rendered
+    transcript for legacy completion backends.
+    """
+    if backends is None: backends = get_backends(group)
+    else: backends = [normalize_backend(b) for b in backends]
+    if not backends: raise LLMError(f"no LLM backends configured in ai.{group}")
 
     now = datetime.datetime.now(datetime.UTC)
-
-    # high to low
-    def sort_key(backend):
-        failure_stats = last_failures[backend["url"]]
-        currently_ok = failure_stats.avoid_until is None or failure_stats.avoid_until < now
-        return currently_ok, -(not currently_ok and failure_stats.consecutive_failures), backend["priority"]
-
-    backends = sorted(backends, key=sort_key, reverse=True)
-
     for backend in backends:
-        try:
-            result = await generate_raw(sess, backend, prompt, stop)
-            assert result, "internal error"
-            backend_successes.labels(backend["url"]).inc()
-            failure_stats = last_failures[backend["url"]]
-            failure_stats.consecutive_failures = 0
-            return result
-        except Exception as e:
-            backend_failures.labels(backend["url"]).inc()
-            logging.warning("LLM backend %s failed: %s", backend["url"], e)
-            failure_stats = last_failures[backend["url"]]
-            failure_stats.avoid_until = now + datetime.timedelta(seconds=2 ** failure_stats.consecutive_failures)
-            failure_stats.consecutive_failures += 1
+        backend_status.setdefault(backend["name"], BackendStatus())
+        if assistant_name: backend.setdefault("assistant_name", assistant_name)
 
-async def generate_raw_chatcompletion(sess: aiohttp.ClientSession, backend, prompt):
-    async with sess.post(backend["url"], json={
-        "messages": [{"role": "user", "content": prompt}],
-        "client": "abr",
-        "max_tokens": 4000,
-        "max_output_tokens": 4000,
-        **backend.get("params", {})
-    }, headers=backend.get("headers", {}), timeout=aiohttp.ClientTimeout(total=300)) as res:
-        data = await res.json()
-        return data["choices"][0]["message"]["content"]
+    # healthy first, then least-recently-failing, then by configured priority
+    def sort_key(backend):
+        status = backend_status[backend["name"]]
+        currently_ok = status.avoid_until is None or status.avoid_until < now
+        return currently_ok, -(0 if currently_ok else status.consecutive_failures), backend["priority"]
+
+    errors = []
+    for backend in sorted(backends, key=sort_key, reverse=True):
+        status = backend_status[backend["name"]]
+        attempts = max(1, int(backend["retries"]) + 1)
+        for attempt in range(attempts):
+            try:
+                gen = await run_tool_loop(sess, backend, messages, prompt=prompt, max_tokens=max_tokens, stop=stop,
+                    tools=tools, tool_handler=tool_handler, max_tool_rounds=max_tool_rounds)
+                if not gen: raise LLMError("empty generation", retryable=True)
+                backend_successes.labels(backend["name"]).inc()
+                status.consecutive_failures = 0
+                status.avoid_until = None
+                return gen
+            except LLMError as e:
+                backend_failures.labels(backend["name"]).inc()
+                logging.warning("LLM backend %s failed (attempt %d/%d): %s", backend["name"], attempt + 1, attempts, e)
+                errors.append(f"{backend['name']}: {e}")
+                if e.retryable and attempt + 1 < attempts:
+                    await asyncio.sleep(e.retry_after if e.retry_after is not None
+                        else min(0.5 * 2 ** attempt + random.uniform(0, 0.5), MAX_BACKOFF))
+                    continue
+                status.consecutive_failures += 1
+                status.avoid_until = datetime.datetime.now(datetime.UTC) + datetime.timedelta(
+                    seconds=min(2 ** status.consecutive_failures, MAX_AVOID))
+                break
+
+    raise LLMError("all LLM backends failed: " + "; ".join(errors))
+
+async def generate(sess: aiohttp.ClientSession, prompt, stop=["\n"], **kwargs):
+    """Legacy text-completion entry point: returns the generated text, or None if everything failed."""
+    try:
+        return (await generate_chat(sess, [message("user", prompt)], prompt=prompt, stop=stop, **kwargs)).text
+    except LLMError as e:
+        logging.warning("generation failed: %s", e)
+        return None
+
+async def generate_raw_chatcompletion(sess: aiohttp.ClientSession, backend, prompt, **kwargs):
+    """Legacy single-backend chat completion entry point."""
+    kwargs.setdefault("max_tokens", 4000)
+    return (await generate_chat(sess, [message("user", prompt)], backends=[backend], **kwargs)).text
 
 filesafe_charset = string.ascii_letters + string.digits + "-"
 

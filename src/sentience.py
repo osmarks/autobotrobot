@@ -1,4 +1,3 @@
-
 import random
 import aiohttp
 from collections import defaultdict, deque
@@ -19,6 +18,35 @@ cleaner = commands.clean_content()
 def clean(ctx, text):
     return cleaner.convert(ctx, text)
 
+DISCORD_MESSAGE_LIMIT = 2000
+
+# Modern chat completion endpoints can call tools, so the bot can actually
+# schedule a reminder instead of us scraping its prose for a timestamp.
+REMINDER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "set_reminder",
+        "description": "Schedule a reminder to be sent in this channel at a given time. Call this rather than merely claiming in text that a reminder has been set.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "time": {
+                    "type": "string",
+                    "description": "When to fire the reminder: an absolute 'YYYY-MM-DD HH:MM:SS' time, a relative offset such as '2h30m', or natural language such as 'tomorrow at noon'."
+                },
+                "reminder": {
+                    "type": "string",
+                    "description": "What to remind people about."
+                }
+            },
+            "required": ["time", "reminder"],
+            "additionalProperties": False
+        }
+    }
+}
+
+REMINDER_REGEX = r"scheduled for (\d+-\d{2}-\d{2} \d{2}:\d{2}:\d{2})"
+
 class Sentience(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -30,15 +58,16 @@ class Sentience(commands.Cog):
         self.vecs = np.stack([ np.frombuffer(base64.b64decode(v), dtype=np.float16) for v in util.config["autoban"]["vecs"] ])
         self.seen_users = defaultdict(lambda: 0)
 
-    async def serialize_history(self, ctx, n=20):
+    async def history_records(self, ctx, n=20):
+        """Recent channel history, oldest first, in a form which can be rendered either
+        as chat messages or as a flat transcript for text completion backends."""
         PREFIXES = [ ctx.prefix + "ai", ctx.prefix + "ag", ctx.prefix + "autogollark", ctx.prefix + "gollark" ]
+        own_name = util.config["ai"]["own_name"]
 
-        prompt = []
+        records = []
         seen = set()
+        length = 0
         async for message in ctx.channel.history(limit=n):
-            display_name = message.author.display_name
-            if message.author == self.bot.user:
-                display_name = util.config["ai"]["own_name"]
             content = message.content
             for prefix in PREFIXES:
                 if content.startswith(prefix):
@@ -49,42 +78,121 @@ class Sentience(commands.Cog):
                 content = "[attachments]"
             if not content:
                 continue
-            if message.author == self.bot.user:
+
+            is_own = message.author == self.bot.user
+            if is_own:
                 if content in seen: continue
                 seen.add(content)
 
-            prompt.append(f"[{util.render_time(message.created_at)}] {display_name}: {content}\n")
-
+            reply_note = None
             if message.reference:
                 if ref := message.reference.cached_message:
-                    prompt.append(f"[replying to {util.config["ai"]["own_name"] if ref.author == self.bot.user else ref.author.display_name} at {util.render_time(ref.created_at)}]\n")
+                    ref_name = own_name if ref.author == self.bot.user else ref.author.display_name
+                    reply_note = f"[replying to {ref_name} at {util.render_time(ref.created_at)}]"
 
-            if sum(len(x) for x in prompt) > util.config["ai"]["max_len"]:
+            records.append({
+                "own": is_own,
+                "name": own_name if is_own else message.author.display_name,
+                "time": util.render_time(message.created_at),
+                "text": content,
+                "reply_note": reply_note,
+                # vision-capable backends get the images; everyone else sees the text
+                "images": [] if is_own else [ (a.url, a.content_type) for a in message.attachments
+                    if (a.content_type or "").startswith("image/") ]
+            })
+
+            length += len(content) + len(records[-1]["name"]) + 10
+            if length > util.config["ai"]["max_len"]:
                 break
-        prompt.reverse()
-        return prompt
+        records.reverse()
+        return records
+
+    def chat_messages(self, records):
+        """Render history as chat messages: the bot's own lines are assistant turns,
+        everyone else's are user turns tagged with who said what and when."""
+        system = util.config["ai"].get("system_prompt") or util.config["ai"]["prompt_start"]
+        messages = [util.message("system", system.strip())]
+        for record in records:
+            if record["own"]:
+                messages.append(util.message("assistant", record["text"]))
+                continue
+            header = f"[{record['time']}] {record['name']}:"
+            if record["reply_note"]: header = record["reply_note"] + "\n" + header
+            parts = [util.text_part(f"{header} {record['text']}")]
+            parts.extend(util.image_part(url, mime_type) for url, mime_type in record["images"])
+            messages.append(util.message("user", parts, name=record["name"]))
+        # some APIs require the last turn to be a user turn
+        if not records or records[-1]["own"]:
+            messages.append(util.message("user", f"[{util.render_time(datetime.now(timezone.utc))}] (continue)"))
+        return messages
+
+    def legacy_prompt(self, records):
+        """Render history as the flat transcript text completion backends expect."""
+        lines = []
+        for record in records:
+            if record["reply_note"]: lines.append(record["reply_note"] + "\n")
+            lines.append(f"[{record['time']}] {record['name']}: {record['text']}\n")
+        lines.append(f'[{util.render_time(datetime.now(timezone.utc))}] {util.config["ai"]["own_name"]}:')
+        return util.config["ai"]["prompt_start"] + "\n".join(lines)
+
+    def reminder_tools(self, ctx):
+        if not util.config["ai"].get("tools"): return None, None
+        reminders_cog = self.bot.get_cog("Reminders")
+        if not reminders_cog: return None, None
+
+        async def handle(call):
+            if call.name != "set_reminder": return f"error: no such tool {call.name}"
+            time = str(call.arguments.get("time", "")).strip()
+            reminder = str(call.arguments.get("reminder", "")).strip()
+            if not time or not reminder: return "error: both time and reminder are required"
+            await reminders_cog.remind(ctx, time=time, reminder=reminder, notify=False)
+            return f"reminder scheduled for {time}"
+
+        return [REMINDER_TOOL], handle
+
+    async def send_chunked(self, ctx, text):
+        """Discord caps messages at 2000 characters; chat models do not."""
+        while text:
+            if len(text) <= DISCORD_MESSAGE_LIMIT:
+                chunk, text = text, ""
+            else:
+                split = text.rfind("\n", 0, DISCORD_MESSAGE_LIMIT)
+                if split <= 0: split = DISCORD_MESSAGE_LIMIT
+                chunk, text = text[:split], text[split:].lstrip("\n")
+            await ctx.send(chunk)
+
+    async def scrape_reminder(self, ctx, generation, query):
+        """Fallback for backends without tool calling: trust the model's own prose."""
+        reminders_cog = self.bot.get_cog("Reminders")
+        if not reminders_cog: return
+        if reminder_timestamp := re.search(REMINDER_REGEX, generation):
+            await reminders_cog.remind(ctx, time=reminder_timestamp.group(1), reminder=query or generation, notify=False)
 
     @commands.command(help="Highly advanced AI Assistant.")
     async def ai(self, ctx, *, query=None):
         if timeout := self.timeouts.get(ctx.channel.id):
             if timeout > datetime.now():
                 return
-        prompt = await self.serialize_history(ctx)
-        prompt.append(f'[{util.render_time(datetime.now(timezone.utc))}] {util.config["ai"]["own_name"]}:')
-        print(util.config["ai"]["prompt_start"] + "\n".join(prompt))
-        generation = await util.generate(self.session, util.config["ai"]["prompt_start"] + "\n".join(prompt), stop=["\n\n[", "\n---\n"])
-        assert generation, "backend failed"
-        generation = generation.strip().rstrip("\n[ ")
-        if generation:
-            await ctx.send(generation)
+        records = await self.history_records(ctx)
+        tools, tool_handler = self.reminder_tools(ctx)
 
-            reminders_cog = self.bot.get_cog("Reminders")
-            if reminders_cog:
-                reminder_timestamp = re.search(r"scheduled for (\d+-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", generation)
-                if reminder_timestamp:
-                    await reminders_cog.remind(ctx, time=reminder_timestamp.group(1), reminder=query or generation, notify=False)
+        async with ctx.typing():
+            try:
+                generation = await util.generate_chat(self.session, self.chat_messages(records),
+                    prompt=self.legacy_prompt(records), stop=["\n\n[", "\n---\n"],
+                    assistant_name=util.config["ai"]["own_name"], tools=tools, tool_handler=tool_handler)
+            except util.LLMError as e:
+                raise ValueError(f"No LLM backend available ({e}).")
 
-        if generation.endswith("/quit"):
+        text = generation.text.strip().rstrip("\n[ ")
+        if text:
+            await self.send_chunked(ctx, text)
+            if not generation.tool_calls:
+                await self.scrape_reminder(ctx, text, query)
+        elif generation.tool_calls:
+            await ctx.send("Done.")
+
+        if text.endswith("/quit"):
             await ctx.send("Disconnecting AI as requested.")
             self.timeouts[ctx.channel.id] = datetime.now() + timedelta(seconds=1200)
 
@@ -113,8 +221,15 @@ class Sentience(commands.Cog):
         chan = self.bot.get_channel(channel)
         if chan:
             context = "\n".join(self.praise_context_buffers[target["user"]])
-            praise_message = await util.generate_raw_chatcompletion(self.session, util.config["ai"]["chat_completions"], prompt + "\n" + context)
-            praise_message = praise_message.strip()
+            try:
+                generation = await util.generate_chat(self.session, [
+                    util.message("system", prompt),
+                    util.message("user", context or "(nothing has been said yet)")
+                ], group="chat_completions", max_tokens=util.config["autopraise"].get("max_tokens", 1000))
+            except util.LLMError as e:
+                logging.warning("Autopraise generation failed: %s", e)
+                return
+            praise_message = generation.text.strip()
             if praise_message and praise_message != util.config["autopraise"]["no_praise"]:
                 await chan.send(praise_message)
                 self.praise_context_buffers[target["user"]].append(f"{util.config["ai"]["own_name"]}: {praise_message}")
