@@ -43,10 +43,13 @@ async def serialize_history(ctx, n=20):
 
             if content in seen: continue
             seen.add(content)
+
+        prompt.append(f"[{util.render_time(message.created_at)}] {display_name}: {content}\n")
+
         if message.reference:
             if ref := message.reference.cached_message:
                 prompt.append(f"[replying to {config["autogollark"]["name"] if ref.author == bot.user else ref.author.display_name} at {util.render_time(ref.created_at)}]")
-        prompt.append(f"[{util.render_time(message.created_at)}] {display_name}: {content}\n")
+
         if sum(len(x) for x in prompt) > util.config["ai"]["max_len"]:
             break
     prompt.reverse()
@@ -87,7 +90,7 @@ async def autogollark(ctx, session):
     # generate response
     generation = await util.generate(session, gollark_data + conversation, stop=["\n["])
     while True:
-        new_generation = generation.strip().strip("[\n ")
+        new_generation = generation.strip().rstrip("[\n ")
         new_generation = new_generation.removesuffix("---")
         if new_generation == generation:
             break

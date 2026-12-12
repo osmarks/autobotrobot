@@ -52,10 +52,13 @@ class Sentience(commands.Cog):
             if message.author == self.bot.user:
                 if content in seen: continue
                 seen.add(content)
+
+            prompt.append(f"[{util.render_time(message.created_at)}] {display_name}: {content}\n")
+
             if message.reference:
                 if ref := message.reference.cached_message:
-                    prompt.append(f"[replying to {util.config["ai"]["own_name"] if ref.author == self.bot.user else ref.author.display_name} at {util.render_time(ref.created_at)}]")
-            prompt.append(f"[{util.render_time(message.created_at)}] {display_name}: {content}\n")
+                    prompt.append(f"[replying to {util.config["ai"]["own_name"] if ref.author == self.bot.user else ref.author.display_name} at {util.render_time(ref.created_at)}]\n")
+
             if sum(len(x) for x in prompt) > util.config["ai"]["max_len"]:
                 break
         prompt.reverse()
@@ -68,9 +71,10 @@ class Sentience(commands.Cog):
                 return
         prompt = await self.serialize_history(ctx)
         prompt.append(f'[{util.render_time(datetime.now(timezone.utc))}] {util.config["ai"]["own_name"]}:')
-        generation = await util.generate(self.session, util.config["ai"]["prompt_start"] + "".join(prompt))
+        print(util.config["ai"]["prompt_start"] + "\n".join(prompt))
+        generation = await util.generate(self.session, util.config["ai"]["prompt_start"] + "\n".join(prompt), stop=["\n\n[", "\n---\n"])
         assert generation, "backend failed"
-        generation = generation.strip()
+        generation = generation.strip().rstrip("\n[ ")
         if generation:
             await ctx.send(generation)
 

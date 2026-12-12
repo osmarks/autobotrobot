@@ -99,9 +99,9 @@ async def initialize():
             logging.info("Connected to %s on IRC", channel)
             joined.add(channel)
 
-    def disconnect(conn, event):
-        logging.warn("Disconnected from IRC, reinitializing")
-        teardown()
+    async def disconnect(conn, event):
+        logging.warning("Disconnected from IRC, reinitializing")
+        await teardown()
         if not conn.planned_disconnection: asyncio.create_task(initialize())
 
     # TODO: do better thing
